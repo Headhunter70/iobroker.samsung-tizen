@@ -3,11 +3,36 @@
 const utils = require('@iobroker/adapter-core');
 const SamsungTizen = require('./samsung-tizen');
 
+// Schlüssel = Datenpunkt unter apps.*
+const APPS = {
+    cinema: { id: 'TBKC000001.ToubkalCinema', name: 'Toubkal Cinema' },
+    plex: { id: '3201512006963', name: 'Plex' },
+    youtube: { id: '111299001912', name: 'YouTube' },
+    netflix: { id: '3201907018807', name: 'Netflix' },
+    prime: { id: '3201910019365', name: 'Prime Video' },
+    disney: { id: '3202204027038', name: 'Disney+' },
+    spotify: { id: '3201606009684', name: 'Spotify' }
+};
+
+const KEYS = [
+    'KEY_UP', 'KEY_DOWN', 'KEY_LEFT', 'KEY_RIGHT', 'KEY_ENTER',
+    'KEY_RETURN', 'KEY_HOME', 'KEY_MENU', 'KEY_SOURCE',
+    'KEY_VOLUP', 'KEY_VOLDOWN', 'KEY_MUTE',
+    'KEY_CHUP', 'KEY_CHDOWN',
+    'KEY_PLAY', 'KEY_PAUSE', 'KEY_STOP', 'KEY_FF', 'KEY_REWIND',
+    'KEY_RED', 'KEY_GREEN', 'KEY_YELLOW', 'KEY_BLUE',
+    'KEY_0', 'KEY_1', 'KEY_2', 'KEY_3', 'KEY_4',
+    'KEY_5', 'KEY_6', 'KEY_7', 'KEY_8', 'KEY_9'
+];
+
 class SamsungTizenAdapter extends utils.Adapter {
     constructor(options = {}) {
         super({ ...options, name: 'samsung-tizen' });
         this.tv = null;
         this.pollTimer = null;
+        this.stopped = false;
+        this.isOn = null;
+        this.currentApp = null;
 
         this.on('ready', this.onReady.bind(this));
         this.on('stateChange', this.onStateChange.bind(this));
@@ -15,140 +40,158 @@ class SamsungTizenAdapter extends utils.Adapter {
     }
 
     async onReady() {
-        this.log.info('Samsung Tizen Adapter gestartet');
         await this.createStates();
 
-        const { ip, mac, port, name, token, pollInterval } = this.config;
-
-        if (!ip) {
-            this.log.error('Keine TV IP-Adresse konfiguriert!');
+        // Dieselben Namen wie im Einstellungsformular (admin/jsonConfig.json).
+        const { host, macAddress, port, appName, token, pollInterval } = this.config;
+        if (!host) {
+            this.log.error('Keine IP-Adresse des TVs eingetragen');
             return;
         }
 
         this.tv = new SamsungTizen({
-            ip,
-            mac,
-            port: port || 8001,
-            name: name || 'ioBroker',
+            ip: host,
+            mac: macAddress,
+            port: Number(port) || 8002,
+            name: appName || 'ioBroker',
             token,
             logger: this.log,
-            onToken: async (t) => {
-                this.log.info(`Neues Token gespeichert: ${t}`);
-                const obj = await this.getForeignObjectAsync(`system.adapter.${this.namespace}`);
-                if (obj) {
-                    obj.native.token = t;
-                    await this.setForeignObjectAsync(`system.adapter.${this.namespace}`, obj);
-                }
-            }
+            onToken: t => this.saveToken(t)
         });
+        this.pollMs = Math.max(5, Number(pollInterval) || 10) * 1000;
 
         await this.subscribeStatesAsync('*');
-        this.startPolling(pollInterval || 5000);
+        await this.poll();
+    }
+
+    // Startet die Instanz neu, das Token wird danach aus der Konfiguration gelesen.
+    async saveToken(token) {
+        try {
+            await this.extendForeignObjectAsync(`system.adapter.${this.namespace}`, { native: { token } });
+            this.log.info('Fernsteuerung am TV freigegeben, Token gespeichert');
+        } catch (err) {
+            this.log.error(`Token nicht gespeichert: ${err.message}`);
+        }
     }
 
     async createStates() {
-        const statesDef = [
-            // Power
-            ['power',        { name: 'Power', type: 'boolean', role: 'switch.power', read: true, write: true }],
-            // Lautstärke
-            ['volume',       { name: 'Lautstärke', type: 'number', role: 'level.volume', min: 0, max: 100, read: true, write: true }],
-            ['mute',         { name: 'Stummschalten', type: 'boolean', role: 'media.mute', read: true, write: true }],
-            // Kanal
-            ['channel',      { name: 'Kanal', type: 'number', role: 'media.channel', read: true, write: true }],
-            // Apps
-            ['launchApp',    { name: 'App starten (App-ID)', type: 'string', role: 'media.input', read: false, write: true }],
-            ['currentApp',   { name: 'Aktuelle App', type: 'string', role: 'media.input', read: true, write: false }],
-            // Keys
-            ['sendKey',      { name: 'Taste senden (z.B. KEY_HOME)', type: 'string', role: 'button', read: false, write: true }],
-            // Info
-            ['info.connected', { name: 'Verbunden', type: 'boolean', role: 'indicator.connected', read: true, write: false }],
-            ['info.modelName', { name: 'Modell', type: 'string', role: 'info.name', read: true, write: false }],
-            ['info.tvName',    { name: 'TV Name', type: 'string', role: 'info.name', read: true, write: false }],
-            ['info.os',        { name: 'Betriebssystem', type: 'string', role: 'info.hardware', read: true, write: false }],
-        ];
-
-        for (const [id, common] of statesDef) {
-            await this.setObjectNotExistsAsync(id, { type: 'state', common, native: {} });
+        const states = {
+            power: { name: 'TV an/aus', type: 'boolean', role: 'switch.power', read: true, write: true },
+            volume: { name: 'Lautstärke', type: 'number', role: 'level.volume', min: 0, max: 100, read: true, write: true },
+            mute: { name: 'Stumm', type: 'boolean', role: 'media.mute', read: true, write: true },
+            channel: { name: 'Kanal', type: 'number', role: 'media.channel', read: true, write: true },
+            launchApp: { name: 'App starten (Name oder App-ID)', type: 'string', role: 'media.input', read: false, write: true },
+            currentApp: { name: 'Sichtbare App', type: 'string', role: 'media.input', read: true, write: false },
+            sendKey: { name: 'Taste senden (z.B. KEY_HOME)', type: 'string', role: 'text', read: false, write: true },
+            'info.connected': { name: 'TV erreichbar', type: 'boolean', role: 'indicator.connected', read: true, write: false },
+            'info.modelName': { name: 'Modell', type: 'string', role: 'info.name', read: true, write: false },
+            'info.tvName': { name: 'TV-Name', type: 'string', role: 'info.name', read: true, write: false },
+            'info.os': { name: 'Betriebssystem', type: 'string', role: 'info.hardware', read: true, write: false }
+        };
+        for (const [key, app] of Object.entries(APPS)) {
+            states[`apps.${key}`] = { name: `${app.name} starten`, type: 'boolean', role: 'button', read: false, write: true };
         }
-
-        // Direkttasten als Buttons
-        const keys = [
-            'KEY_UP', 'KEY_DOWN', 'KEY_LEFT', 'KEY_RIGHT', 'KEY_ENTER',
-            'KEY_RETURN', 'KEY_HOME', 'KEY_MENU', 'KEY_SOURCE',
-            'KEY_VOLUP', 'KEY_VOLDOWN', 'KEY_MUTE',
-            'KEY_CHUP', 'KEY_CHDOWN',
-            'KEY_PLAY', 'KEY_PAUSE', 'KEY_STOP', 'KEY_FF', 'KEY_REWIND',
-            'KEY_RED', 'KEY_GREEN', 'KEY_YELLOW', 'KEY_BLUE',
-            'KEY_0', 'KEY_1', 'KEY_2', 'KEY_3', 'KEY_4',
-            'KEY_5', 'KEY_6', 'KEY_7', 'KEY_8', 'KEY_9'
-        ];
-        for (const key of keys) {
-            await this.setObjectNotExistsAsync(`keys.${key}`, {
-                type: 'state',
-                common: { name: key, type: 'boolean', role: 'button', read: false, write: true },
-                native: {}
-            });
+        for (const key of KEYS) {
+            states[`keys.${key}`] = { name: key, type: 'boolean', role: 'button', read: false, write: true };
+        }
+        for (const [id, common] of Object.entries(states)) {
+            await this.setObjectNotExistsAsync(id, { type: 'state', common, native: {} });
         }
     }
 
     async onStateChange(id, state) {
-        if (!state || state.ack) return;
-        if (!this.tv) return;
-
-        const dp = id.replace(`${this.namespace}.`, '');
-        this.log.debug(`State geändert: ${dp} = ${state.val}`);
+        if (!state || state.ack || !this.tv) return;
+        const dp = id.slice(this.namespace.length + 1);
+        // Tasten und Apps sind Taster, nur "gedrückt" zählt.
+        if ((dp.startsWith('keys.') || dp.startsWith('apps.')) && !state.val) return;
 
         try {
-            if (dp === 'power') {
-                if (state.val) {
-                    await this.tv.powerOn();
-                } else {
-                    await this.tv.sendKey('KEY_POWER');
-                }
-            } else if (dp === 'volume') {
-                await this.tv.setVolume(Number(state.val));
-            } else if (dp === 'mute') {
-                await this.tv.sendKey('KEY_MUTE');
-            } else if (dp === 'channel') {
-                await this.tv.setChannel(Number(state.val));
-            } else if (dp === 'launchApp') {
-                await this.tv.launchApp(String(state.val));
-            } else if (dp === 'sendKey') {
-                await this.tv.sendKey(String(state.val));
-            } else if (dp.startsWith('keys.')) {
-                const key = dp.replace('keys.', '');
-                await this.tv.sendKey(key);
-            }
+            await this.execute(dp, state.val);
+            // An/Aus bestätigt erst die nächste Abfrage, der TV braucht dafür einen Moment.
+            if (dp !== 'power') await this.setStateAsync(id, state.val, true);
         } catch (err) {
-            this.log.error(`Fehler bei State ${dp}: ${err.message}`);
+            this.log.warn(`${dp}: ${err.message}`);
         }
     }
 
-    startPolling(interval) {
-        this.pollTimer = this.setInterval(async () => {
-            if (!this.tv) return;
-            try {
-                const info = await this.tv.getDeviceInfo();
-                if (info) {
-                    await this.setStateAsync('info.connected', true, true);
-                    await this.setStateAsync('power', true, true);
-                    await this.setStateAsync('info.modelName', info.ModelName || '', true);
-                    await this.setStateAsync('info.tvName', info.FriendlyName || '', true);
-                    await this.setStateAsync('info.os', info.OS || '', true);
-                } else {
-                    await this.setStateAsync('info.connected', false, true);
-                    await this.setStateAsync('power', false, true);
-                }
-            } catch {
-                await this.setStateAsync('info.connected', false, true);
-                await this.setStateAsync('power', false, true);
+    async execute(dp, val) {
+        if (dp === 'power') return this.setPower(!!val);
+        if (dp === 'volume') return this.tv.setVolume(Number(val));
+        if (dp === 'mute') return this.tv.setMute(!!val);
+        if (dp === 'channel') return this.tv.setChannel(val);
+        if (dp === 'sendKey') return this.tv.sendKey(String(val).trim());
+        if (dp.startsWith('keys.')) return this.tv.sendKey(dp.slice('keys.'.length));
+        if (dp.startsWith('apps.')) return this.tv.launchApp(APPS[dp.slice('apps.'.length)].id);
+        if (dp === 'launchApp') {
+            const wanted = String(val).trim();
+            const known = Object.entries(APPS).find(
+                ([key, app]) => [key, app.name.toLowerCase()].includes(wanted.toLowerCase())
+            );
+            return this.tv.launchApp(known ? known[1].id : wanted);
+        }
+        throw new Error('Datenpunkt ist nicht schaltbar');
+    }
+
+    async setPower(on) {
+        const info = await this.tv.getDeviceInfo();
+        const isOn = this.isPoweredOn(info);
+        // KEY_POWER schaltet um, deshalb nur senden, wenn sich etwas ändern soll.
+        if (on === isOn) return;
+        if (on && !info) return this.tv.wake();
+        await this.tv.sendKey('KEY_POWER');
+    }
+
+    // Im Standby antwortet der TV noch eine Weile, meldet dann aber "standby".
+    isPoweredOn(info) {
+        return !!info && (info.PowerState === undefined || info.PowerState === 'on');
+    }
+
+    async findVisibleApp() {
+        const ids = Object.entries(APPS);
+        // Zuletzt sichtbare App zuerst, meist reicht dann eine Abfrage.
+        ids.sort((a, b) => Number(b[1].name === this.currentApp) - Number(a[1].name === this.currentApp));
+        for (const [, app] of ids) {
+            const status = await this.tv.getApp(app.id);
+            if (status && status.visible) return app.name;
+        }
+        return '';
+    }
+
+    async poll() {
+        try {
+            const info = await this.tv.getDeviceInfo();
+            const on = this.isPoweredOn(info);
+            await this.setStateChangedAsync('info.connected', !!info, true);
+            await this.setStateChangedAsync('power', on, true);
+            if (this.isOn !== on) {
+                this.isOn = on;
+                this.log.info(on ? 'TV ist an' : 'TV ist aus');
             }
-        }, interval);
+            if (info) {
+                await this.setStateChangedAsync('info.modelName', info.modelName || '', true);
+                await this.setStateChangedAsync('info.tvName', info.name || '', true);
+                await this.setStateChangedAsync('info.os', info.OS || '', true);
+            }
+            if (on) {
+                this.currentApp = await this.findVisibleApp();
+                const volume = await this.tv.getVolume();
+                const mute = await this.tv.getMute();
+                if (volume !== null) await this.setStateChangedAsync('volume', volume, true);
+                if (mute !== null) await this.setStateChangedAsync('mute', mute, true);
+            } else {
+                this.currentApp = '';
+            }
+            await this.setStateChangedAsync('currentApp', this.currentApp, true);
+        } catch (err) {
+            this.log.debug(`Abfrage unvollständig: ${err.message}`);
+        }
+        if (!this.stopped) this.pollTimer = this.setTimeout(() => this.poll(), this.pollMs);
     }
 
     onUnload(callback) {
         try {
-            if (this.pollTimer) this.clearInterval(this.pollTimer);
+            this.stopped = true;
+            if (this.pollTimer) this.clearTimeout(this.pollTimer);
             if (this.tv) this.tv.disconnect();
         } finally {
             callback();
@@ -157,7 +200,7 @@ class SamsungTizenAdapter extends utils.Adapter {
 }
 
 if (require.main !== module) {
-    module.exports = (options) => new SamsungTizenAdapter(options);
+    module.exports = options => new SamsungTizenAdapter(options);
 } else {
     new SamsungTizenAdapter();
 }

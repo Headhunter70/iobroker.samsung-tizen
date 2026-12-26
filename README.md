@@ -1,142 +1,96 @@
-# ioBroker Samsung Tizen TV Adapter
+# ioBroker-Adapter für Samsung Tizen TVs
 
-[![CI](https://github.com/YOUR_GITHUB/ioBroker.samsung-tizen/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR_GITHUB/ioBroker.samsung-tizen/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+Steuert einen Samsung-TV im lokalen Netz: an/aus, Lautstärke, Apps, Tasten.
+Getestet mit einem QN85B (Modell 2022).
 
-Steuere deinen **Samsung Tizen Smart TV** (ab 2016) direkt aus ioBroker – via WebSocket API, WakeOnLAN und REST.
+## Wege zum TV
 
----
-
-## Funktionen
-
-- **Power** – TV ein/ausschalten (WakeOnLAN + Soft-Off)  
-- **Lautstärke & Mute** – setzen und stummschalten  
-- **Kanal** – direkt wechseln  
-- **Apps** – Netflix, YouTube, ARD etc. starten  
-- **Tasten** – alle Fernbedienungstasten senden  
-- **TV-Info** – Modell, Name, Status auslesen
-
----
-
-## Voraussetzungen
-
-- Samsung Tizen TV (ab 2016)
-- TV und ioBroker im gleichen Netzwerk
-- Port 8001 im TV erreichbar (keine Firewall dazwischen)
-- Für WakeOnLAN: TV-Einstellung "Netzwerk-Standby" aktivieren
-
----
+| Weg | Port | Wofür | Kopplung |
+|---|---|---|---|
+| REST | 8001 | Status, Apps starten | nein |
+| UPnP | 9197 | Lautstärke, Stumm | nein |
+| WebSocket (TLS) | 8002 | Tasten, Ausschalten, Kanal | ja |
+| Wake-on-LAN | – | Einschalten | nein |
 
 ## Installation
 
 ```bash
 cd /opt/iobroker
-npm install iobroker.samsung-tizen
+iobroker url https://github.com/Headhunter70/iobroker.samsung-tizen
 iobroker add samsung-tizen
 ```
 
-Oder über Admin UI → "Aus eigener URL installieren" → GitHub-URL eingeben.
+## Einstellungen
 
----
+| Feld | Beschreibung |
+|---|---|
+| IP-Adresse | am besten im Router fest vergeben |
+| Port | `8002` |
+| MAC-Adresse | nur zum Einschalten nötig |
+| Name | steht in der Anfrage am TV |
+| Token | wird automatisch eingetragen |
+| Abfrage-Intervall | in Sekunden, mindestens 5 |
 
-## Konfiguration
-
-| Parameter | Beschreibung | Beispiel |
-|---|---|---|
-| IP-Adresse | Lokale IP des TVs | `192.168.1.100` |
-| MAC-Adresse | Für WakeOnLAN (optional) | `AA:BB:CC:DD:EE:FF` |
-| Port | WebSocket-Port | `8001` |
-| Gerätename | Name am TV | `ioBroker` |
-| Abfrageintervall | Status-Check (ms) | `5000` |
-
-**Ersten Start:** Am TV erscheint eine Verbindungsanfrage → "Zulassen" drücken. Das Token wird automatisch gespeichert.
-
----
+**Kopplung:** Beim ersten Tastendruck fragt der TV nach, dort „Zulassen“ wählen.
+Das Token wird gespeichert und die Instanz startet einmal neu.
 
 ## Datenpunkte
 
-### Steuerung (write)
+| Datenpunkt | Typ | Schreibbar | Beschreibung |
+|---|---|---|---|
+| `power` | boolean | ja | an/aus, bestätigt erst bei der nächsten Abfrage |
+| `volume` | number | ja | 0–100 |
+| `mute` | boolean | ja | Stumm |
+| `channel` | number | ja | Kanal über Zifferntasten |
+| `launchApp` | string | ja | App-Name aus der Liste unten oder App-ID |
+| `apps.*` | button | ja | App starten |
+| `sendKey` | string | ja | z. B. `KEY_HOME` |
+| `keys.KEY_*` | button | ja | einzelne Tasten |
+| `currentApp` | string | nein | sichtbare App, nur Apps aus der Liste unten |
+| `info.*` | – | nein | erreichbar, Modell, Name, Betriebssystem |
 
-| Datenpunkt | Typ | Beschreibung |
-|---|---|---|
-| `power` | boolean | TV ein/aus |
-| `volume` | number 0–100 | Lautstärke |
-| `mute` | boolean | Mute umschalten |
-| `channel` | number | Kanal wechseln |
-| `launchApp` | string | App-ID starten |
-| `sendKey` | string | Taste senden |
-| `keys.KEY_*` | button | Direkttasten |
+## Apps
 
-### Status (read)
-
-| Datenpunkt | Typ | Beschreibung |
-|---|---|---|
-| `info.connected` | boolean | Verbunden? |
-| `info.modelName` | string | Modell |
-| `info.tvName` | string | TV-Name |
-| `info.os` | string | Tizen OS |
-
----
-
-## Tasten-Referenz
-
-```
-Navigation:  KEY_UP  KEY_DOWN  KEY_LEFT  KEY_RIGHT  KEY_ENTER  KEY_RETURN
-Menü:        KEY_HOME  KEY_MENU  KEY_SOURCE
-Lautstärke:  KEY_VOLUP  KEY_VOLDOWN  KEY_MUTE
-Kanal:       KEY_CHUP  KEY_CHDOWN
-Ziffern:     KEY_0 – KEY_9
-Playback:    KEY_PLAY  KEY_PAUSE  KEY_STOP  KEY_FF  KEY_REWIND
-Farbe:       KEY_RED  KEY_GREEN  KEY_YELLOW  KEY_BLUE
-```
-
----
-
-## Bekannte App-IDs
-
-| App | ID |
+| Datenpunkt | App-ID |
 |---|---|
-| Netflix | `11101200001` |
-| YouTube | `111299001912` |
-| Amazon Prime | `3201910019365` |
-| Disney+ | `3201901017640` |
-| Spotify | `3201606009684` |
-| ARD Mediathek | `3201711012438` |
-| ZDF Mediathek | `3201710014866` |
+| `apps.cinema` | `TBKC000001.ToubkalCinema` (eigene App) |
+| `apps.plex` | `3201512006963` |
+| `apps.youtube` | `111299001912` |
+| `apps.netflix` | `3201907018807` |
+| `apps.prime` | `3201910019365` |
+| `apps.disney` | `3202204027038` |
+| `apps.spotify` | `3201606009684` |
 
----
+App-IDs können je nach Modell und Region abweichen. Ist eine App nicht
+installiert, steht das als Warnung im Log.
 
 ## Beispiele
 
 ```javascript
-// TV einschalten
 setState('samsung-tizen.0.power', true);
-
-// Lautstärke auf 20
 setState('samsung-tizen.0.volume', 20);
-
-// Netflix starten
-setState('samsung-tizen.0.launchApp', '11101200001');
-
-// HOME-Taste drücken
+setState('samsung-tizen.0.launchApp', 'youtube');
 setState('samsung-tizen.0.keys.KEY_HOME', true);
-
-// TV um 23 Uhr automatisch ausschalten
-schedule('0 23 * * *', () => {
-    setState('samsung-tizen.0.power', false);
-});
 ```
 
----
+## Probleme
 
-## Troubleshooting
+- **Lässt sich nicht einschalten:** MAC-Adresse prüfen und am TV das Einschalten über das Netzwerk erlauben.
+- **Tasten werden abgelehnt:** Token im Formular leeren, Gerät in der Geräteliste am TV entfernen, neu koppeln.
+- **Plötzlich nicht erreichbar:** Meist hat der TV eine neue IP-Adresse bekommen.
 
-**TV nicht erkannt** → Firewall prüfen, Port 8001 muss erreichbar sein  
-**WakeOnLAN funktioniert nicht** → "Netzwerk-Standby" im TV aktivieren  
-**Unauthorized** → Token löschen, Adapter neu starten, Anfrage am TV bestätigen  
+## Änderungen
 
----
+### 0.2.0
+- Kopplung über den verschlüsselten Port, Token wird gespeichert
+- Einstellungen aus dem Formular werden wirklich verwendet
+- Apps starten und sichtbare App anzeigen
+- Lautstärke und Stumm lesen und setzen
+- Standby zählt nicht mehr als eingeschaltet
+
+### 0.1.0
+- Erste Version
 
 ## Lizenz
 
-MIT © 2025 Your Name
+MIT, © 2026 Headhunter70

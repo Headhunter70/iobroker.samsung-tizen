@@ -1,340 +1,237 @@
 'use strict';
 
 const WebSocket = require('ws');
-const axios = require('axios');
-const wol = require('wol');
+const http = require('http');
+const dgram = require('dgram');
+
+const REST_PORT = 8001;
+const UPNP_PORT = 9197;
+const RENDERING_CONTROL = 'urn:schemas-upnp-org:service:RenderingControl:1';
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 /**
- * Samsung Tizen TV Controller
- * Kommuniziert via WebSocket mit der Tizen TV API (Port 8001/8002)
+ * Samsung Tizen TV Controller.
+ *
+ * Drei Wege zum TV:
+ *  - REST (8001): Geräteinfo, App-Status, App starten. Ohne Kopplung.
+ *  - UPnP (9197): Lautstärke und Stumm. Ohne Kopplung.
+ *  - WebSocket (8002, TLS): Tasten. Beim ersten Mal muss am TV "Zulassen"
+ *    gedrückt werden, danach gilt das gespeicherte Token.
  */
 class SamsungTizen {
-    /**
-     * @param {object} opts
-     * @param {string} opts.ip          - TV IP-Adresse
-     * @param {string} [opts.mac]       - MAC-Adresse für WakeOnLAN
-     * @param {number} [opts.port]      - Port (default 8001)
-     * @param {string} [opts.name]      - Gerätename (wird am TV angezeigt)
-     * @param {string} [opts.token]     - Gespeichertes Auth-Token
-     * @param {object} [opts.logger]    - Logger (ioBroker log)
-     * @param {Function} [opts.onToken] - Callback wenn neues Token erhalten
-     */
     constructor(opts) {
         this.ip = opts.ip;
         this.mac = opts.mac || null;
-        this.port = opts.port || 8001;
+        this.port = opts.port || 8002;
+        this.restPort = opts.restPort || REST_PORT;
+        this.upnpPort = opts.upnpPort || UPNP_PORT;
         this.name = opts.name || 'ioBroker';
         this.token = opts.token || null;
         this.log = opts.logger || console;
         this.onToken = opts.onToken || null;
 
         this.ws = null;
-        this.wsConnected = false;
-        this.messageQueue = [];
-        this.responseHandlers = new Map();
-        this._msgId = 1;
+        this.connecting = null;
     }
 
-    // ─────────────────────────────────────────────
-    // WebSocket-Verbindung
-    // ─────────────────────────────────────────────
+    // ── HTTP ─────────────────────────────────────
 
-    /**
-     * Öffnet eine WebSocket-Verbindung zum TV.
-     * Tizen TV verwendet folgendes URL-Format:
-     *   ws://<IP>:8001/api/v2/channels/samsung.remote.control?name=<base64-Name>&token=<token>
-     */
-    async connect(timeout = 10000) {
-        if (this.wsConnected && this.ws) return;
-
-        const encodedName = Buffer.from(this.name).toString('base64');
-        let url = `ws://${this.ip}:${this.port}/api/v2/channels/samsung.remote.control?name=${encodedName}`;
-        if (this.token) url += `&token=${this.token}`;
-
-        this.log.debug(`Verbinde mit TV: ${url}`);
-
+    request(port, method, path, { headers = {}, body, timeout = 4000 } = {}) {
         return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
-                reject(new Error(`WebSocket Timeout nach ${timeout}ms`));
-                if (this.ws) this.ws.terminate();
-            }, timeout);
-
-            this.ws = new WebSocket(url, { rejectUnauthorized: false });
-
-            this.ws.on('open', () => {
-                this.log.debug('WebSocket verbunden');
-            });
-
-            this.ws.on('message', (data) => {
-                try {
-                    const msg = JSON.parse(data);
-                    this.log.debug(`WS Nachricht: ${JSON.stringify(msg)}`);
-
-                    if (msg.event === 'ms.channel.connect') {
-                        // Token extrahieren
-                        const newToken = msg.data && msg.data.token;
-                        if (newToken && newToken !== this.token) {
-                            this.token = String(newToken);
-                            this.log.info(`TV Token erhalten: ${this.token}`);
-                            if (this.onToken) this.onToken(this.token);
-                        }
-                        this.wsConnected = true;
-                        clearTimeout(timer);
-                        resolve();
-                    } else if (msg.event === 'ms.channel.unauthorized') {
-                        clearTimeout(timer);
-                        reject(new Error('TV hat Verbindung verweigert (Unauthorized)'));
-                    } else {
-                        // Antwort an wartende Handler
-                        const id = msg.id || (msg.data && msg.data.id);
-                        if (id && this.responseHandlers.has(id)) {
-                            this.responseHandlers.get(id)(msg);
-                            this.responseHandlers.delete(id);
-                        }
-                    }
-                } catch (e) {
-                    this.log.warn(`Fehler beim Parsen der WS-Nachricht: ${e.message}`);
+            const req = http.request(
+                {
+                    host: this.ip,
+                    port,
+                    method,
+                    path,
+                    timeout,
+                    agent: false,
+                    headers: { ...headers, 'Content-Length': body ? Buffer.byteLength(body) : 0 }
+                },
+                res => {
+                    let data = '';
+                    res.setEncoding('utf8');
+                    res.on('data', chunk => (data += chunk));
+                    res.on('error', reject);
+                    res.on('end', () => resolve({ status: res.statusCode, body: data }));
                 }
-            });
-
-            this.ws.on('error', (err) => {
-                this.log.debug(`WebSocket Fehler: ${err.message}`);
-                this.wsConnected = false;
-                clearTimeout(timer);
-                reject(err);
-            });
-
-            this.ws.on('close', () => {
-                this.log.debug('WebSocket getrennt');
-                this.wsConnected = false;
-                this.ws = null;
-            });
-        });
-    }
-
-    disconnect() {
-        if (this.ws) {
-            this.ws.terminate();
-            this.ws = null;
-            this.wsConnected = false;
-        }
-    }
-
-    async ensureConnected() {
-        if (!this.wsConnected || !this.ws) {
-            await this.connect();
-        }
-    }
-
-    // ─────────────────────────────────────────────
-    // Tasten senden
-    // ─────────────────────────────────────────────
-
-    /**
-     * Sendet einen Tastendruck an den TV.
-     * @param {string} key - z.B. 'KEY_HOME', 'KEY_VOLUP', 'KEY_0' ...
-     */
-    async sendKey(key) {
-        await this.ensureConnected();
-        const payload = {
-            method: 'ms.remote.control',
-            params: {
-                Cmd: 'Click',
-                DataOfCmd: key,
-                Option: 'false',
-                TypeOfRemote: 'SendRemoteKey'
-            }
-        };
-        this.log.debug(`Sende Taste: ${key}`);
-        this.ws.send(JSON.stringify(payload));
-        // Kurze Pause damit der TV die Taste verarbeiten kann
-        await this._sleep(100);
-    }
-
-    /**
-     * Mehrere Tasten nacheinander senden
-     * @param {string[]} keys
-     * @param {number} [delayMs=300]
-     */
-    async sendKeys(keys, delayMs = 300) {
-        for (const key of keys) {
-            await this.sendKey(key);
-            await this._sleep(delayMs);
-        }
-    }
-
-    // ─────────────────────────────────────────────
-    // Power
-    // ─────────────────────────────────────────────
-
-    /**
-     * TV einschalten via Wake-On-LAN
-     */
-    async powerOn() {
-        if (!this.mac) {
-            this.log.warn('Keine MAC-Adresse konfiguriert – WakeOnLAN nicht möglich');
-            return;
-        }
-        return new Promise((resolve, reject) => {
-            wol.wake(this.mac, (err) => {
-                if (err) {
-                    this.log.error(`WakeOnLAN Fehler: ${err.message}`);
-                    reject(err);
-                } else {
-                    this.log.info(`WakeOnLAN Paket gesendet an ${this.mac}`);
-                    resolve();
-                }
-            });
-        });
-    }
-
-    // ─────────────────────────────────────────────
-    // Lautstärke
-    // ─────────────────────────────────────────────
-
-    /**
-     * Lautstärke auf einen bestimmten Wert setzen (0-100).
-     * Tizen API hat keine direkte setVolume-Methode,
-     * daher wird der aktuelle Wert geholt und dann angepasst.
-     */
-    async setVolume(targetVol) {
-        await this.ensureConnected();
-        const payload = {
-            method: 'ms.remote.control',
-            params: {
-                Cmd: 'Click',
-                DataOfCmd: 'KEY_VOLUP',
-                Option: 'false',
-                TypeOfRemote: 'SendRemoteKey'
-            }
-        };
-
-        // Über REST API versuchen (neuere TVs)
-        try {
-            const resp = await axios.get(`http://${this.ip}:8001/api/v2/`, { timeout: 3000 });
-            this.log.debug(`TV Info: ${JSON.stringify(resp.data)}`);
-        } catch {
-            // ignorieren
-        }
-
-        // Volume via KEY_VOL? senden – direkter Weg über Tizen REST
-        await this._setVolumeRest(targetVol);
-    }
-
-    async _setVolumeRest(vol) {
-        // Neuere Samsung TVs unterstützen direktes Volume-Setzen via REST
-        try {
-            await axios.put(
-                `http://${this.ip}:8001/api/v2/channels/samsung.remote.control`,
-                { method: 'ms.remote.control', params: { Cmd: 'SetVolume', Volume: vol } },
-                { timeout: 3000 }
             );
-        } catch {
-            // Fallback: Über KEY_VOLUP/KEY_VOLDOWN annähern
-            this.log.debug('REST Volume nicht unterstützt, verwende Keys als Fallback');
-        }
-    }
-
-    // ─────────────────────────────────────────────
-    // Kanal
-    // ─────────────────────────────────────────────
-
-    /**
-     * Kanal direkt setzen (Ziffern einzeln senden + KEY_ENTER)
-     * @param {number} channel
-     */
-    async setChannel(channel) {
-        const digits = String(channel).split('');
-        const keyMap = {
-            '0': 'KEY_0', '1': 'KEY_1', '2': 'KEY_2', '3': 'KEY_3',
-            '4': 'KEY_4', '5': 'KEY_5', '6': 'KEY_6', '7': 'KEY_7',
-            '8': 'KEY_8', '9': 'KEY_9'
-        };
-        const keys = digits.map(d => keyMap[d]).filter(Boolean);
-        keys.push('KEY_ENTER');
-        await this.sendKeys(keys, 400);
-    }
-
-    // ─────────────────────────────────────────────
-    // Apps
-    // ─────────────────────────────────────────────
-
-    /**
-     * App starten
-     * @param {string} appId - z.B. '11101200001' für Netflix, '3201907018807' für YouTube
-     */
-    async launchApp(appId) {
-        await this.ensureConnected();
-        const payload = {
-            method: 'ms.channel.emit',
-            params: {
-                event: 'ed.apps.launch',
-                to: 'host',
-                data: {
-                    appId: appId,
-                    action_type: 'DEEP_LINK',
-                    metaTag: ''
-                }
-            }
-        };
-        this.log.info(`Starte App: ${appId}`);
-        this.ws.send(JSON.stringify(payload));
-    }
-
-    /**
-     * Installierte Apps abrufen
-     * @returns {Promise<Array>}
-     */
-    async getInstalledApps() {
-        await this.ensureConnected();
-        return new Promise((resolve) => {
-            const id = `getApps_${this._msgId++}`;
-            const timeout = setTimeout(() => resolve([]), 5000);
-
-            this.responseHandlers.set(id, (msg) => {
-                clearTimeout(timeout);
-                resolve((msg.data && msg.data.data) || []);
-            });
-
-            const payload = {
-                method: 'ms.channel.emit',
-                id,
-                params: {
-                    event: 'ed.installedApp.get',
-                    to: 'host'
-                }
-            };
-            this.ws.send(JSON.stringify(payload));
+            req.on('timeout', () => req.destroy(new Error('Zeitüberschreitung')));
+            req.on('error', reject);
+            req.end(body);
         });
     }
 
-    // ─────────────────────────────────────────────
-    // Geräteinformationen
-    // ─────────────────────────────────────────────
-
-    /**
-     * TV-Geräteinformationen via REST API abrufen
-     * Funktioniert nur wenn TV eingeschaltet ist.
-     * @returns {Promise<object|null>}
-     */
+    /** Geräteinfo, oder null wenn der TV nicht antwortet. */
     async getDeviceInfo() {
         try {
-            const resp = await axios.get(`http://${this.ip}:8001/api/v2/`, {
-                timeout: 3000,
-                headers: { 'User-Agent': 'ioBroker Samsung Tizen Adapter' }
-            });
-            return resp.data && resp.data.device ? resp.data.device : resp.data;
+            const res = await this.request(this.restPort, 'GET', '/api/v2/');
+            return res.status === 200 ? JSON.parse(res.body).device || null : null;
         } catch {
             return null;
         }
     }
 
-    // ─────────────────────────────────────────────
-    // Hilfsmethoden
-    // ─────────────────────────────────────────────
+    // ── Apps ─────────────────────────────────────
 
-    _sleep(ms) {
-        return new Promise(resolve => setTimeout(resolve, ms));
+    /** { name, running, visible, version }, oder null wenn nicht installiert. */
+    async getApp(appId) {
+        const res = await this.request(this.restPort, 'GET', `/api/v2/applications/${encodeURIComponent(appId)}`);
+        return res.status === 200 ? JSON.parse(res.body) : null;
+    }
+
+    async launchApp(appId) {
+        const res = await this.request(this.restPort, 'POST', `/api/v2/applications/${encodeURIComponent(appId)}`);
+        if (res.status === 404) throw new Error(`App ${appId} ist auf dem TV nicht installiert`);
+        if (res.status !== 200) throw new Error(`App ${appId} nicht gestartet, TV antwortet ${res.status}`);
+    }
+
+    // ── Lautstärke ───────────────────────────────
+
+    async rendering(action, args = '') {
+        const body =
+            '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" ' +
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>' +
+            `<u:${action} xmlns:u="${RENDERING_CONTROL}"><InstanceID>0</InstanceID><Channel>Master</Channel>${args}</u:${action}>` +
+            '</s:Body></s:Envelope>';
+        const res = await this.request(this.upnpPort, 'POST', '/upnp/control/RenderingControl1', {
+            headers: { 'Content-Type': 'text/xml; charset="utf-8"', SOAPAction: `"${RENDERING_CONTROL}#${action}"` },
+            body
+        });
+        if (res.status !== 200) throw new Error(`${action} fehlgeschlagen, TV antwortet ${res.status}`);
+        return res.body;
+    }
+
+    async getVolume() {
+        const m = (await this.rendering('GetVolume')).match(/<CurrentVolume>(\d+)</);
+        return m ? Number(m[1]) : null;
+    }
+
+    async getMute() {
+        const m = (await this.rendering('GetMute')).match(/<CurrentMute>(\w+)</);
+        return m ? m[1] === '1' || m[1].toLowerCase() === 'true' : null;
+    }
+
+    async setVolume(volume) {
+        if (!Number.isFinite(volume)) throw new Error('Lautstärke ist keine Zahl');
+        const v = Math.max(0, Math.min(100, Math.round(volume)));
+        await this.rendering('SetVolume', `<DesiredVolume>${v}</DesiredVolume>`);
+    }
+
+    async setMute(mute) {
+        await this.rendering('SetMute', `<DesiredMute>${mute ? 1 : 0}</DesiredMute>`);
+    }
+
+    // ── Tasten ───────────────────────────────────
+
+    connect() {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.connecting) return Promise.resolve();
+        if (!this.connecting) {
+            this.connecting = this.openSocket().finally(() => (this.connecting = null));
+        }
+        return this.connecting;
+    }
+
+    openSocket() {
+        // Ohne Token wartet der TV auf "Zulassen", das dauert.
+        const timeout = this.token ? 10000 : 45000;
+        const scheme = this.port === 8001 ? 'ws' : 'wss';
+        const name = encodeURIComponent(Buffer.from(this.name).toString('base64'));
+        const token = this.token ? `&token=${encodeURIComponent(this.token)}` : '';
+        const url = `${scheme}://${this.ip}:${this.port}/api/v2/channels/samsung.remote.control?name=${name}${token}`;
+
+        return new Promise((resolve, reject) => {
+            // Der TV hat ein selbst signiertes Zertifikat.
+            const ws = new WebSocket(url, { rejectUnauthorized: false, handshakeTimeout: 10000 });
+            this.ws = ws;
+            const fail = err => {
+                clearTimeout(timer);
+                if (this.ws === ws) this.ws = null;
+                ws.terminate();
+                reject(err);
+            };
+            const timer = setTimeout(
+                () => fail(new Error(this.token ? 'TV antwortet nicht' : 'Am TV wurde nicht "Zulassen" gedrückt')),
+                timeout
+            );
+            ws.on('message', data => {
+                let msg;
+                try {
+                    msg = JSON.parse(data);
+                } catch {
+                    return;
+                }
+                if (msg.event === 'ms.channel.connect') {
+                    clearTimeout(timer);
+                    const newToken = msg.data && msg.data.token;
+                    if (newToken && String(newToken) !== this.token) {
+                        this.token = String(newToken);
+                        if (this.onToken) this.onToken(this.token);
+                    }
+                    resolve();
+                } else if (msg.event === 'ms.channel.unauthorized') {
+                    fail(new Error('TV hat die Fernsteuerung abgelehnt'));
+                } else if (msg.event === 'ms.channel.timeOut') {
+                    fail(new Error('Am TV wurde nicht "Zulassen" gedrückt'));
+                }
+            });
+            ws.on('error', fail);
+            ws.on('close', () => {
+                if (this.ws === ws) this.ws = null;
+                fail(new Error('TV hat die Verbindung geschlossen'));
+            });
+        });
+    }
+
+    disconnect() {
+        if (this.ws) this.ws.terminate();
+        this.ws = null;
+    }
+
+    async sendKey(key) {
+        if (!/^KEY_[A-Z0-9_]+$/.test(key)) throw new Error(`Ungültige Taste: ${key}`);
+        await this.connect();
+        const payload = {
+            method: 'ms.remote.control',
+            params: { Cmd: 'Click', DataOfCmd: key, Option: 'false', TypeOfRemote: 'SendRemoteKey' }
+        };
+        await new Promise((resolve, reject) =>
+            this.ws.send(JSON.stringify(payload), err => (err ? reject(err) : resolve()))
+        );
+        await sleep(100);
+    }
+
+    async setChannel(channel) {
+        if (!/^\d+$/.test(String(channel))) throw new Error('Kanal ist keine Zahl');
+        for (const digit of String(channel)) {
+            await this.sendKey(`KEY_${digit}`);
+            await sleep(300);
+        }
+        await this.sendKey('KEY_ENTER');
+    }
+
+    // ── Einschalten ──────────────────────────────
+
+    async wake() {
+        const hex = String(this.mac || '').replace(/[^0-9a-f]/gi, '');
+        if (hex.length !== 12) throw new Error('Keine gültige MAC-Adresse eingetragen');
+        const packet = Buffer.concat([Buffer.alloc(6, 0xff), ...Array(16).fill(Buffer.from(hex, 'hex'))]);
+        const broadcast = this.ip.replace(/\.\d+$/, '.255');
+        const socket = dgram.createSocket('udp4');
+        try {
+            await new Promise((resolve, reject) => {
+                socket.once('error', reject);
+                socket.bind(() => {
+                    socket.setBroadcast(true);
+                    socket.send(packet, 9, broadcast, err => (err ? reject(err) : resolve()));
+                });
+            });
+        } finally {
+            socket.close();
+        }
     }
 }
 

@@ -1,8 +1,12 @@
 {
   "common": {
     "name": "samsung-tizen",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "news": {
+      "0.2.0": {
+        "en": "Repaired: secure pairing, app launch and status, volume, power state",
+        "de": "Repariert: Kopplung, Apps starten und anzeigen, Lautstärke, An/Aus"
+      },
       "0.1.0": {
         "en": "Initial release",
         "de": "Erste Version"
@@ -22,25 +26,24 @@
     "license": "MIT",
     "platform": "Javascript/Node.js",
     "main": "src/main.js",
-    "icon": "admin/samsung-tizen.png",
+    "icon": "samsung-tizen.png",
     "enabled": true,
-    "extIcon": "https://raw.githubusercontent.com/YOUR_GITHUB/ioBroker.samsung-tizen/main/admin/samsung-tizen.png",
-    "readme": "https://github.com/YOUR_GITHUB/ioBroker.samsung-tizen/blob/main/README.md",
+    "extIcon": "https://raw.githubusercontent.com/Headhunter70/iobroker.samsung-tizen/main/admin/samsung-tizen.png",
+    "readme": "https://github.com/Headhunter70/iobroker.samsung-tizen/blob/main/README.md",
     "loglevel": "info",
     "mode": "daemon",
     "type": "media",
-    "messagebox": true,
     "adminUI": {
       "config": "json"
     }
   },
   "native": {
-    "ip": "",
-    "mac": "",
-    "port": 8001,
-    "name": "ioBroker",
+    "host": "",
+    "macAddress": "",
+    "port": 8002,
+    "appName": "ioBroker",
     "token": "",
-    "pollInterval": 5000
+    "pollInterval": 10
   },
   "instanceObjects": []
 }
