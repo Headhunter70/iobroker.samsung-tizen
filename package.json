@@ -1,6 +1,6 @@
 {
   "name": "iobroker.samsung-tizen",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "ioBroker adapter to control Samsung Tizen TVs",
   "author": {
     "name": "Headhunter70"

@@ -133,6 +133,7 @@ class SamsungTizenAdapter extends utils.Adapter {
     }
 
     async setPower(on) {
+        if (!on) this.tv.cancelWake();
         const info = await this.tv.getDeviceInfo();
         const isOn = this.isPoweredOn(info);
         // KEY_POWER schaltet um, deshalb nur senden, wenn sich etwas ändern soll.

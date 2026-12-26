@@ -75,11 +75,14 @@ setState('samsung-tizen.0.keys.KEY_HOME', true);
 
 ## Probleme
 
-- **Lässt sich nicht einschalten:** MAC-Adresse prüfen und am TV das Einschalten über das Netzwerk erlauben.
+- **Lässt sich nicht einschalten:** MAC-Adresse prüfen und am TV „Einschalten mit Mobilgerät“ aktivieren (Netzwerk → Experteneinstellungen).
 - **Tasten werden abgelehnt:** Token im Formular leeren, Gerät in der Geräteliste am TV entfernen, neu koppeln.
 - **Plötzlich nicht erreichbar:** Meist hat der TV eine neue IP-Adresse bekommen.
 
 ## Änderungen
+
+### 0.2.1
+- Weckpaket wird bis zu 30 s wiederholt, bis der TV an ist
 
 ### 0.2.0
 - Kopplung über den verschlüsselten Port, Token wird gespeichert

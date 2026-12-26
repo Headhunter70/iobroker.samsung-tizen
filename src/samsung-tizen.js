@@ -32,9 +32,12 @@ class SamsungTizen {
         this.token = opts.token || null;
         this.log = opts.logger || console;
         this.onToken = opts.onToken || null;
+        this.wakeTimeout = opts.wakeTimeout || 30000;
+        this.wakeInterval = opts.wakeInterval || 500;
 
         this.ws = null;
         this.connecting = null;
+        this.wakeRun = null;
     }
 
     // ── HTTP ─────────────────────────────────────
@@ -66,9 +69,9 @@ class SamsungTizen {
     }
 
     /** Geräteinfo, oder null wenn der TV nicht antwortet. */
-    async getDeviceInfo() {
+    async getDeviceInfo(timeout = 4000) {
         try {
-            const res = await this.request(this.restPort, 'GET', '/api/v2/');
+            const res = await this.request(this.restPort, 'GET', '/api/v2/', { timeout });
             return res.status === 200 ? JSON.parse(res.body).device || null : null;
         } catch {
             return null;
@@ -187,6 +190,7 @@ class SamsungTizen {
     }
 
     disconnect() {
+        this.cancelWake();
         if (this.ws) this.ws.terminate();
         this.ws = null;
     }
@@ -215,10 +219,33 @@ class SamsungTizen {
 
     // ── Einschalten ──────────────────────────────
 
+    /**
+     * Weckt den TV und wartet, bis er an ist. Ein einzelnes Paket geht im WLAN
+     * leicht verloren, wenn der TV schläft, deshalb wird es laufend wiederholt.
+     */
     async wake() {
         const hex = String(this.mac || '').replace(/[^0-9a-f]/gi, '');
         if (hex.length !== 12) throw new Error('Keine gültige MAC-Adresse eingetragen');
         const packet = Buffer.concat([Buffer.alloc(6, 0xff), ...Array(16).fill(Buffer.from(hex, 'hex'))]);
+
+        const run = (this.wakeRun = {});
+        const end = Date.now() + this.wakeTimeout;
+        while (Date.now() < end) {
+            await this.sendWakePacket(packet);
+            await sleep(this.wakeInterval);
+            const info = await this.getDeviceInfo(1500);
+            // Abgebrochen durch Ausschalten, Beenden oder einen neueren Aufruf.
+            if (this.wakeRun !== run) return;
+            if (info && (info.PowerState === undefined || info.PowerState === 'on')) return;
+        }
+        throw new Error('TV reagiert nicht auf das Einschalten. Ist am TV "Einschalten mit Mobilgerät" aktiv?');
+    }
+
+    cancelWake() {
+        this.wakeRun = null;
+    }
+
+    async sendWakePacket(packet) {
         const broadcast = this.ip.replace(/\.\d+$/, '.255');
         const socket = dgram.createSocket('udp4');
         try {

@@ -1,8 +1,12 @@
 {
   "common": {
     "name": "samsung-tizen",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "news": {
+      "0.2.1": {
+        "en": "Repeat the wake-up packet until the TV is on",
+        "de": "Weckpaket wiederholen, bis der TV an ist"
+      },
       "0.2.0": {
         "en": "Repaired: secure pairing, app launch and status, volume, power state",
         "de": "Repariert: Kopplung, Apps starten und anzeigen, Lautstärke, An/Aus"
